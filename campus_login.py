@@ -1,15 +1,24 @@
-import time
 import os
+import subprocess
+import sys
+import time
+import winreg
+from pathlib import Path
+
 from dotenv import load_dotenv
-from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeoutError
+
+from portal import login
 
 
-# 加载同目录下的 .env 文件（打包成 exe 后也会读取当前目录）
-load_dotenv()
+# 源码读取项目目录的 .env；打包后读取 exe 同目录的 .env
+CONFIG_DIR = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
+load_dotenv(CONFIG_DIR / ".env")
 
 
-# 如果本机已安装 Playwright 浏览器，让 PyInstaller 单文件 exe 也能找到
-if not os.environ.get("PLAYWRIGHT_BROWSERS_PATH"):
+# 打包版本从 exe 内寻找浏览器；源码版本使用本机已安装的浏览器
+if getattr(sys, "frozen", False):
+    os.environ.setdefault("PLAYWRIGHT_BROWSERS_PATH", "0")
+elif not os.environ.get("PLAYWRIGHT_BROWSERS_PATH"):
     _local_ms_playwright = os.path.join(
         os.environ.get("LOCALAPPDATA", ""), "ms-playwright"
     )
@@ -17,156 +26,103 @@ if not os.environ.get("PLAYWRIGHT_BROWSERS_PATH"):
         os.environ["PLAYWRIGHT_BROWSERS_PATH"] = _local_ms_playwright
 
 
-# =========================
-# 配置区（从 .env 文件读取）
-# =========================
-
 USERNAME = os.getenv("NEU_USERNAME", "")
 PASSWORD = os.getenv("NEU_PASSWORD", "")
+AUTO_START = os.getenv("NEU_AUTO_START", "true").strip().lower()
+WIFI_PROFILE = os.getenv("NEU_WIFI_PROFILE", "").strip()
 
-if not USERNAME or not PASSWORD:
-    raise RuntimeError(
-        "环境变量 NEU_USERNAME 或 NEU_PASSWORD 未设置。\n"
-        "请在程序同目录下的 .env 文件中填写账号和密码，"
-        "可参考 .env.example 模板。"
-    )
+if AUTO_START not in {"true", "false", "1", "0", "yes", "no", "on", "off"}:
+    raise RuntimeError("NEU_AUTO_START 只能设置为 true 或 false")
 
-IPGW_URL = "http://ipgw.neu.edu.cn"
+AUTO_START_ENABLED = AUTO_START in {"true", "1", "yes", "on"}
 
-LOGIN_URL = (
-    "https://pass.neu.edu.cn/tpass/login"
-    "?service=http%3A%2F%2Fipgw.neu.edu.cn%2Fsrun_portal_sso%3Fac_id%3D15"
-)
-
-HEADLESS = True          # True = 不弹浏览器窗口；如果失败，改成 False 调试
-START_DELAY = 5          # 开机自启时等 WiFi 连上，单位秒
-TIMEOUT_MS = 30000
+START_DELAY = 5
 
 
-# =========================
-# 页面操作工具
-# =========================
+def sync_autostart() -> bool:
+    """Keep this user's Windows startup entry in sync with .env."""
+    key_path = r"Software\Microsoft\Windows\CurrentVersion\Run"
+    value_name = "NEU Campus Login"
 
-def fill_first(page, selectors: list[str], value: str) -> bool:
-    for selector in selectors:
+    if getattr(sys, "frozen", False):
+        command = f'"{Path(sys.executable).resolve()}"'
+    else:
+        pythonw = Path(sys.executable).resolve().with_name("pythonw.exe")
+        runner = CONFIG_DIR / "startup_runner.pyw"
+        if AUTO_START_ENABLED and (not pythonw.is_file() or not runner.is_file()):
+            raise RuntimeError("开机自启需要当前 Python 环境的 pythonw.exe 和项目内的 startup_runner.pyw")
+        command = f'"{pythonw}" "{runner}"'
+
+    with winreg.CreateKeyEx(
+        winreg.HKEY_CURRENT_USER,
+        key_path,
+        0,
+        winreg.KEY_QUERY_VALUE | winreg.KEY_SET_VALUE,
+    ) as key:
         try:
-            loc = page.locator(selector).first
-            if loc.count() > 0 and loc.is_visible(timeout=1500):
-                loc.fill(value)
-                return True
-        except Exception:
-            pass
-    return False
+            current = winreg.QueryValueEx(key, value_name)[0]
+        except FileNotFoundError:
+            current = None
+
+        if AUTO_START_ENABLED and current != command:
+            winreg.SetValueEx(key, value_name, 0, winreg.REG_SZ, command)
+        elif not AUTO_START_ENABLED and current is not None:
+            winreg.DeleteValue(key, value_name)
+
+    return AUTO_START_ENABLED
 
 
-def click_first(page, selectors: list[str]) -> bool:
-    for selector in selectors:
-        try:
-            loc = page.locator(selector).first
-            if loc.count() > 0 and loc.is_visible(timeout=1500):
-                loc.click()
-                return True
-        except Exception:
-            pass
-    return False
+def connect_saved_wifi() -> None:
+    """Connect the saved campus Wi-Fi profile before opening the login page."""
+    if not WIFI_PROFILE:
+        return
 
+    flags = subprocess.CREATE_NO_WINDOW
+    try:
+        # This also lets Windows reconnect before this program starts next time.
+        profile_result = subprocess.run(
+            ["netsh", "wlan", "set", "profileparameter", f"name={WIFI_PROFILE}", "connectionmode=auto"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=15,
+            creationflags=flags,
+            check=False,
+        )
+        if profile_result.returncode != 0:
+            print(f"Wi-Fi 自动连接设置失败，继续尝试连接配置 {WIFI_PROFILE}")
 
-# =========================
-# 主登录流程
-# =========================
+        connect_result = subprocess.run(
+            ["netsh", "wlan", "connect", f"name={WIFI_PROFILE}"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=15,
+            creationflags=flags,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"连接 Wi-Fi 配置 {WIFI_PROFILE} 超时") from exc
+
+    if connect_result.returncode != 0:
+        raise RuntimeError(f"无法连接已保存的 Wi-Fi 配置 {WIFI_PROFILE}，请检查网络名称和无线网卡")
+
 
 def campus_login() -> None:
+    if not USERNAME or not PASSWORD:
+        raise RuntimeError(
+            "环境变量 NEU_USERNAME 或 NEU_PASSWORD 未设置。\n"
+            "请在程序同目录下的 .env 文件中填写账号和密码，"
+            "可参考 .env.example 模板。"
+        )
+
+    connect_saved_wifi()
     time.sleep(START_DELAY)
 
-    with sync_playwright() as p:
-        browser = p.chromium.launch(
-            headless=HEADLESS,
-            args=[
-                "--disable-gpu",
-                "--no-sandbox",
-            ],
-        )
-
-        context = browser.new_context(
-            viewport={"width": 1400, "height": 900},
-            ignore_https_errors=True,
-        )
-
-        page = context.new_page()
-        page.set_default_timeout(TIMEOUT_MS)
-
-        try:
-            page.goto(LOGIN_URL, wait_until="domcontentloaded", timeout=TIMEOUT_MS)
-            time.sleep(2)
-
-            # 如果还在一网通办登录页，就填写账号密码并提交
-            if "pass.neu.edu.cn" in page.url:
-                ok_user = fill_first(
-                    page,
-                    [
-                        'input[name="un"]',
-                        'input#un',
-                        'input[name="username"]',
-                        'input#username',
-                        'input[type="text"]',
-                        'input[placeholder*="账号"]',
-                        'input[placeholder*="用户名"]',
-                        'input[placeholder*="学号"]',
-                    ],
-                    USERNAME,
-                )
-
-                ok_pass = fill_first(
-                    page,
-                    [
-                        'input[name="pd"]',
-                        'input#pd',
-                        'input[name="password"]',
-                        'input#password',
-                        'input[type="password"]',
-                        'input[placeholder*="密码"]',
-                    ],
-                    PASSWORD,
-                )
-
-                if not ok_user or not ok_pass:
-                    raise RuntimeError("没有找到账号或密码输入框")
-
-                clicked = click_first(
-                    page,
-                    [
-                        "#index_login_btn",
-                        "#login",
-                        ".login-btn",
-                        ".login_box_landing_btn",
-                        'button[type="submit"]',
-                        'input[type="submit"]',
-                        'button:has-text("登录")',
-                        'a:has-text("登录")',
-                        "text=登录",
-                    ],
-                )
-
-                if not clicked:
-                    page.locator('input[type="password"]').first.press("Enter")
-
-                try:
-                    page.wait_for_load_state("networkidle", timeout=15000)
-                except PlaywrightTimeoutError:
-                    pass
-
-                time.sleep(2)
-
-            # 最后访问一次网关主页，触发/确认放行
-            page.goto(IPGW_URL, wait_until="domcontentloaded", timeout=TIMEOUT_MS)
-            time.sleep(2)
-
-            print("campus login done")
-            print("current url:", page.url)
-
-        finally:
-            browser.close()
+    login(USERNAME, PASSWORD)
 
 
 if __name__ == "__main__":
-    campus_login()
+    if len(sys.argv) > 2 or (len(sys.argv) == 2 and sys.argv[1] != "--startup-only"):
+        raise SystemExit("用法: campus_login.py [--startup-only]")
+    sync_autostart()
+    if len(sys.argv) == 1:
+        campus_login()
